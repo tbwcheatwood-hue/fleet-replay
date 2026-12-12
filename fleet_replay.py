@@ -417,7 +417,13 @@ def run_gui(path, options):
             self.ev=events
             by={gpu:[] for gpu in self.devices}
             for r in rows:
-                if r['gpu'] in by: by[r['gpu']].append(r)
+                gpu=r['gpu']
+                if gpu not in by:
+                    # A capture without device rows still gets its lanes.
+                    by[gpu]=[]
+                    self.names.setdefault(gpu,r.get('name') or gpu)
+                    self.pci.setdefault(gpu,(r.get('bus') or '—').removeprefix('00000000:'))
+                by[gpu].append(r)
             self.rows=by
             self.times={g:[r['t'] for r in rr] for g,rr in by.items()}
 

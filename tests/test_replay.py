@@ -534,6 +534,21 @@ class PhaseATest(unittest.TestCase):
             self.assertIn(name, install, 'install.sh does not copy ' + name)
             self.assertIn(name, deb, 'build-deb.sh does not package ' + name)
 
+    def test_window_rows_carry_device_labels_when_devices_table_is_empty(self):
+        path = self.dir / 'labels.sqlite3'
+        store = Store(path)
+        try:
+            sid = store.start('labels', time.time(), 2)
+            store.db.execute('INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)',
+                             (sid, 1.0, 'GPU-a', '00000000:01:00.0', 'RTX 3050', 5, 100, 6144, 30, 9))
+            store.db.commit()
+            self.assertEqual(store.devices(sid), [])
+            rows, truncated = store.window(sid, 0, 10)
+            self.assertFalse(truncated)
+            self.assertEqual((rows[0]['bus'], rows[0]['name']), ('00000000:01:00.0', 'RTX 3050'))
+        finally:
+            store.close()
+
     def test_window_cache_is_bounded_and_clearable(self):
         cache = WindowCache(size=2)
         cache.put('a', 1)

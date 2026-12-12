@@ -2,9 +2,17 @@
 
 A standalone Linux desktop recorder and timeline for a two-GPU workstation. Home Fleet Monitor shows what is happening now. Fleet Replay records a window of activity so you can inspect what happened before and after a slowdown.
 
-![Fleet Replay with two example GPU lanes and a Temu Borg request timeline](docs/preview.png)
+![Fleet Replay showing two GPU lanes, a Temu Borg request lane and the evidence list](docs/screenshot-example.png)
 
-*Screenshot uses the bundled synthetic capture, not real workstation data.*
+*Screenshots use the bundled synthetic capture, not real workstation data.*
+
+![Fleet Replay drawing an eight-hour capture from 10 s rollup buckets](docs/screenshot-eight-hours.png)
+
+*The second image is an eight-hour synthetic capture drawn from the 10 s
+rollup table. The single spike near 05:00 survives the rollup.*
+
+Both images come from `tools/capture_window.py`, which opens the app on a
+synthetic capture and keeps only the app window from a desktop screenshot.
 
 ## Download and install
 
@@ -100,4 +108,4 @@ Sources: [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/), [LM Studio RE
 - **No model lane events:** Enable the provider in **Record**, check its localhost URL, and confirm the model server is running. An empty loaded-model list is distinct from a connection error.
 - **Temu Borg authorization error:** Verify that the gateway accepts that key and was launched at the configured port. Pass the key through the launch environment only.
 - **Close the app during a capture:** Fleet Replay asks its collectors to stop and saves the open recording. If the app or OS crashes instead, the next launch can open the incomplete capture.
-- **Test coverage:** Unit/integration tests cover NVIDIA parsing, duplicate model names, the optional HTTP/SSE sources, privacy filtering, and export. The native window was smoke-tested with a synthetic capture. Live dual-GPU and inference hardware testing is separate.
+- **Test coverage:** Unit/integration tests cover NVIDIA parsing, duplicate model names, the optional HTTP/SSE sources, privacy filtering, the schema migrations, the rollup table, the bounded writer and export. The native window is driven by `tests/smoke_gui.py` with a synthetic capture. Live dual-GPU and inference hardware testing is separate.

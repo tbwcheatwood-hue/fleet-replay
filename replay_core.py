@@ -380,7 +380,7 @@ class Store:
 
     def window(self, sid, left, right, limit=MAX_WINDOW_ROWS):
         """Bounded, indexed samples for one viewport. Never returns the whole session by surprise."""
-        rows = self.db.execute('SELECT gpu,t,util,used,total,temp,watts FROM samples '
+        rows = self.db.execute('SELECT gpu,t,util,used,total,temp,watts,bus,name FROM samples '
                                'WHERE session=? AND t BETWEEN ? AND ? ORDER BY t,gpu LIMIT ?',
                                (sid, left, right, limit + 1)).fetchall()
         truncated = len(rows) > limit
@@ -819,6 +819,9 @@ def add_demo(store):
         (99,'LM Studio','model_unload','Model unloaded · example-q4',None),
         (120,'Session','stop','End of example',None),
     ]: store.event(ident,t,src,kind,txt,lat)
+    for source in ('NVIDIA', 'Session', 'LM Studio', 'Temu Borg'):
+        store.note_source(ident, source, 'stopped')
+    store._close_sources(ident, {})
     store.finish(ident,120)
     return ident
 

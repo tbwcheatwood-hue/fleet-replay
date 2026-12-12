@@ -45,10 +45,14 @@ the example capture, and exits 0. **No new screenshot could be taken:**
 `ffmpeg` x11grab and Pillow `ImageGrab` both return a black or failing grab
 because the session is Wayland, GNOME refuses `ScreenshotWindow` to
 unprivileged clients, and no headless X server (`Xvfb`) is installed. The
-picture in `docs/preview.png` is the shipped screenshot of this same synthetic
-capture at this commit; it was viewed and it matches the code, but it was not
-taken here. Repeatable native capture needs a runner with `Xvfb` plus
-`tests/smoke_gui.py` and `FLEET_REPLAY_SMOKE_PNG`.
+picture available then was the shipped `docs/preview.png`; it was viewed and
+matched the code, but it was not taken here. Repeatable native capture needs a
+runner with `Xvfb` plus `tests/smoke_gui.py` and `FLEET_REPLAY_SMOKE_PNG`.
+
+A later pass found a working path: the desktop portal allows one screenshot,
+and `tools/capture_window.py` crops it to the app window and deletes the
+full-screen file. `docs/screenshot-example.png` and
+`docs/screenshot-eight-hours.png` were taken that way on this machine.
 
 ### Timing baseline (synthetic fixture, warm cache)
 
