@@ -76,6 +76,21 @@ Recordings are saved under `$XDG_DATA_HOME/fleet-replay/sessions.sqlite3` (defau
 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
+A headless capture prints one line per source (state, samples, events, drops) and
+returns a status you can branch on:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every selected source ended cleanly and samples were recorded |
+| 4 | Partial evidence: a source errored, stalled or dropped data |
+| 5 | Nothing was measured: no GPU samples at all |
+| 1 | The capture or its database failed |
+| 3 | The database was written by a newer Fleet Replay |
+
+Every capture now carries a `sources` row per provider (state, last success,
+drops) and a `coverage` row per uninterrupted window. A failed provider never
+stops the GPU lane: its state shows the error while the recording continues.
+
 Sources: [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/), [LM Studio REST model list](https://lmstudio.ai/docs/developer/rest/list), [Ollama running models](https://docs.ollama.com/api/ps), and the [Temu Borg event router](https://github.com/tbwcheatwood-hue/Temu_Borg/blob/dc2af016d65e697f539cc03d3fc2ee94111585bd/daemon/src/ide/tail.rs). This first release does not include a model-generated diagnosis; the replay and nearby-event panel show the underlying evidence.
 
 

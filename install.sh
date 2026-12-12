@@ -12,7 +12,7 @@ shortcut="$desktop/Fleet-Replay.desktop"
 case "${1:-}" in
   '') ;;
   --uninstall)
-    rm -f -- "$bin/fleet-replay" "$app/fleet_replay.py" "$app/replay_core.py" "$app/run.sh" "$app/fleet-replay.svg" "$launcher" "$shortcut"
+    rm -f -- "$bin/fleet-replay" "$app/fleet_replay.py" "$app/replay_core.py" "$app/ingest.py" "$app/run.sh" "$app/fleet-replay.svg" "$launcher" "$shortcut"
     printf '%s\n' 'Launchers removed. Your replay database was kept.'
     exit 0;;
   *) printf '%s\n' 'Usage: ./install.sh [--uninstall]' >&2; exit 2;;
@@ -22,7 +22,7 @@ esac
   exit 1
 }
 mkdir -p -- "$bin" "$app" "$(dirname -- "$launcher")" "$desktop"
-install -m 644 -- "$src/fleet_replay.py" "$src/replay_core.py" "$src/fleet-replay.svg" "$app"
+install -m 644 -- "$src/fleet_replay.py" "$src/replay_core.py" "$src/ingest.py" "$src/fleet-replay.svg" "$app"
 install -m 755 -- "$src/run.sh" "$app/run.sh"
 /usr/bin/python3 - "$bin/fleet-replay" "$app/run.sh" "$launcher" "$shortcut" "$app/fleet-replay.svg" <<'PYI'
 from pathlib import Path

@@ -8,9 +8,10 @@ import threading
 import time
 import unittest
 
+from ingest import Writer
 from replay_core import (Recorder, SCHEMA_VERSION, SchemaTooNew, Setup, Store, WindowCache, add_demo,
-                         bucket_series, export_csv, model_names, parse_gpu, safe_inference_event,
-                         validate_origin)
+                         bucket_series, capture_status, export_csv, model_names, parse_gpu,
+                         safe_inference_event, validate_origin)
 
 # The exact v0.1.0 (commit a45570e) schema, used to prove old captures still open.
 V01_SCHEMA = """
@@ -193,6 +194,11 @@ class PhaseATest(unittest.TestCase):
             rollups = store.db.execute('SELECT bucket,n,util_hi FROM rollups WHERE session=1').fetchall()
             self.assertEqual([(r['bucket'], r['n'], r['util_hi']) for r in rollups], [(0, 2, 90)])
             self.assertTrue(store.rollups_cover(1, 0, 2))
+            states = {r['source']: r for r in store.source_states(1)}
+            self.assertEqual(states['NVIDIA']['samples'], 2)
+            self.assertEqual(states['Session']['events'], 1)
+            cover = store.coverage(1)
+            self.assertEqual((cover[0]['lo'], cover[0]['hi'], cover[0]['samples']), (0.0, 2.0, 2))
             self.assertIsNotNone(store.backup_path)
             self.assertTrue(store.backup_path.exists())
             self.assertEqual(os.stat(store.backup_path).st_mode & 0o777, 0o600)
@@ -399,6 +405,134 @@ class PhaseATest(unittest.TestCase):
             listener.close()
             for conn in held:
                 conn.close()
+
+    def test_writer_queue_is_bounded_and_counts_drops(self):
+        store = Store(self.dir / 'queue.sqlite3')
+        writer = Writer(store, maxsize=3)
+        try:
+            writer.stall()
+            accepted = 0
+            for i in range(10):
+                if writer.samples(1, float(i), [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)], 5.0):
+                    accepted += 1
+            self.assertEqual(accepted + writer.drops.get('NVIDIA', 0), 10)
+            self.assertGreaterEqual(writer.drops.get('NVIDIA', 0), 6)
+            self.assertLessEqual(accepted, 4)
+            writer.resume()
+        finally:
+            writer.close(5.0)
+
+    def test_marker_survives_a_saturated_sample_queue(self):
+        path = self.dir / 'marker.sqlite3'
+        store = Store(path)
+        writer = Writer(store, maxsize=2)
+        try:
+            sid = store.start('markers', time.time(), 2)
+            writer.stall()
+            for i in range(50):
+                writer.samples(sid, float(i), [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)], 5.0)
+            self.assertGreater(writer.drops.get('NVIDIA', 0), 0)
+            self.assertTrue(writer.event(sid, 12.0, 'Session', 'marker', 'user marker', None, None))
+            writer.resume()
+        finally:
+            writer.finish(sid, 50.0, writer.drops)
+            writer.close(10.0)
+        check = Store(path)
+        try:
+            texts = [e['text'] for e in check.events(sid)]
+            self.assertIn('user marker', texts)
+        finally:
+            check.close()
+
+    def test_coverage_ledger_keeps_a_gap_and_extends_a_run(self):
+        path = self.dir / 'cover.sqlite3'
+        store = Store(path)
+        try:
+            sid = store.start('coverage', time.time(), 1)
+            for t in (0.0, 1.0, 2.0):
+                store.write_readings(sid, t, [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)], gap=1.5)
+            store.write_readings(sid, 30.0, [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)], gap=1.5)
+            rows = store.coverage(sid)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual((rows[0]['lo'], rows[0]['hi'], rows[0]['samples']), (0.0, 2.0, 3))
+            self.assertEqual((rows[1]['lo'], rows[1]['hi'], rows[1]['samples']), (30.0, 30.0, 1))
+        finally:
+            store.close()
+
+    def test_capture_status_separates_healthy_partial_and_empty(self):
+        path = self.dir / 'status.sqlite3'
+        store = Store(path)
+        try:
+            healthy = store.start('healthy', time.time(), 2)
+            store.note_source(healthy, 'NVIDIA', 'ok')
+            store.write_readings(healthy, 0.0, [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)])
+            store.finish(healthy, 1.0)
+            self.assertEqual(capture_status(store, healthy), 0)
+
+            partial = store.start('partial', time.time(), 2)
+            store.note_source(partial, 'NVIDIA', 'ok')
+            store.note_source(partial, 'Ollama', 'error', 'refused')
+            store.write_readings(partial, 0.0, [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)])
+            store.finish(partial, 1.0)
+            self.assertEqual(capture_status(store, partial), 4)
+
+            empty = store.start('empty', time.time(), 2)
+            store.finish(empty, 1.0)
+            self.assertEqual(capture_status(store, empty), 5)
+        finally:
+            store.close()
+
+    def test_slow_provider_does_not_stall_gpu_recording(self):
+        import socket
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        held = []
+
+        def hold():
+            try:
+                conn, _ = listener.accept()
+                held.append(conn)
+                time.sleep(20)
+            except OSError:
+                pass
+        threading.Thread(target=hold, daemon=True).start()
+        path = self.dir / 'slow.sqlite3'
+        origin = 'http://127.0.0.1:%d' % listener.getsockname()[1]
+        rec = Recorder(path, 'slow provider', Setup(0.5, (('Temu Borg', origin),)),
+                       lambda: ([('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)], None))
+        try:
+            time.sleep(2.0)
+            rec.stop()
+            self.assertTrue(rec.done.wait(12))
+            store = Store(path)
+            try:
+                self.assertGreaterEqual(len(store.readings(rec.sid)), 2)
+                states = {row['source']: row for row in store.source_states(rec.sid)}
+                # A finished capture reports 'stopped' for a source that ended cleanly.
+                self.assertEqual(states['NVIDIA']['state'], 'stopped')
+                self.assertEqual(states['NVIDIA']['samples'], len(store.readings(rec.sid)))
+                self.assertIn(states['Temu Borg']['state'], ('error', 'stopped'))
+                self.assertTrue(store.coverage(rec.sid))
+                self.assertIsNotNone(store.session(rec.sid)['end'])
+                self.assertEqual(rec.error, None)
+            finally:
+                store.close()
+        finally:
+            listener.close()
+            for conn in held:
+                conn.close()
+
+    def test_installers_ship_every_module_the_app_imports(self):
+        root = Path(__file__).resolve().parents[1]
+        modules = sorted(p.name for p in root.glob('*.py'))
+        self.assertIn('ingest.py', modules)
+        install = (root / 'install.sh').read_text()
+        deb = (root / 'build-deb.sh').read_text()
+        for name in modules:
+            self.assertIn(name, install, 'install.sh does not copy ' + name)
+            self.assertIn(name, deb, 'build-deb.sh does not package ' + name)
 
     def test_window_cache_is_bounded_and_clearable(self):
         cache = WindowCache(size=2)

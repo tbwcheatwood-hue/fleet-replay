@@ -16,7 +16,7 @@ Maintainer: Fleet Replay contributors <fleet-replay@localhost>
 Description: Local GPU and inference session recorder
  Record NVIDIA telemetry and optional localhost inference events for replay.
 CTRL
-install -m 644 "$base/fleet_replay.py" "$base/replay_core.py" "$tmp/usr/lib/fleet-replay/"
+install -m 644 "$base/fleet_replay.py" "$base/replay_core.py" "$base/ingest.py" "$tmp/usr/lib/fleet-replay/"
 install -m 644 "$base/fleet-replay.svg" "$tmp/usr/share/icons/hicolor/scalable/apps/fleet-replay.svg"
 cat > "$tmp/usr/bin/fleet-replay" <<'LAUNCH'
 #!/bin/sh

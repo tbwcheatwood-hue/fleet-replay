@@ -30,7 +30,10 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ingest import Writer  # noqa: E402
 from replay_core import Store, add_demo  # noqa: E402
+
+INGEST_RECORDS = 2000
 
 GPU_ROWS = 2
 CADENCE = 2.0
@@ -112,6 +115,41 @@ def gui_refresh_new(store, sid, left, right, pixels):
     return rows
 
 
+def ingest_old_path(store, sid, n=INGEST_RECORDS):
+    """What a 0.2.0 collector did: one committed statement per event on its own loop."""
+    for i in range(n):
+        store.event(sid, float(i), 'Temu Borg', 'inference_complete', 'bench event', 10, 'old:%d' % i)
+
+
+def ingest_writer_path(path, sid, n=INGEST_RECORDS):
+    """The Phase A path: bounded queue, batched commits, one writer."""
+    writer = Writer(Store(path))
+    for i in range(n):
+        writer.event(sid, float(i), 'Temu Borg', 'inference_complete', 'bench event', 10, 'new:%d' % i)
+    writer.finish(sid, float(n), writer.drops)
+    ok = writer.close(20.0)
+    check = Store(path)
+    try:
+        rows = check.db.execute('SELECT count(*) FROM events WHERE session=?', (sid,)).fetchone()[0]
+    finally:
+        check.close()
+    return ok, rows
+
+
+def producer_while_stalled(path, maxsize=500, n=5000):
+    """How long a collector waits when the writer is stuck, and what it drops."""
+    writer = Writer(Store(path), maxsize=maxsize)
+    writer.stall()
+    started = time.perf_counter()
+    for i in range(n):
+        writer.samples(1, float(i), [('GPU-a', 'b', 'n', 5, 100, 6144, 30, 9)], 5.0)
+    elapsed = (time.perf_counter() - started) * 1000
+    drops = writer.drops.get('NVIDIA', 0)
+    writer.resume()
+    writer.close(20.0)
+    return elapsed, drops
+
+
 def inspector_nearest(ev, cursor):
     """What render_details does today: sort every event, keep five."""
     return sorted(sorted(ev, key=lambda e: (abs(e['t'] - cursor), e['t']))[:5], key=lambda e: e['t'])
@@ -175,6 +213,19 @@ def main(argv=None):
                                                            'p95': round(percentile(t6c, .95), 3),
                                                            'rows': n6c,
                                                            'source': store.last_envelope_source}
+            ingest_sid = store.start('BENCH ingest old path', time.time(), CADENCE, True, ('Temu Borg',))
+            started = time.perf_counter()
+            ingest_old_path(store, ingest_sid)
+            report['ingest_old_ms'] = round((time.perf_counter() - started) * 1000, 1)
+            store.finish(ingest_sid, float(INGEST_RECORDS))
+            writer_sid = store.start('BENCH ingest writer path', time.time(), CADENCE, True, ('Temu Borg',))
+            started = time.perf_counter()
+            report['ingest_writer_ok'], report['ingest_writer_rows'] = ingest_writer_path(store.path, writer_sid)
+            report['ingest_writer_ms'] = round((time.perf_counter() - started) * 1000, 1)
+            stalled_ms, stalled_drops = producer_while_stalled(store.path)
+            report['producer_stalled_ms'] = round(stalled_ms, 1)
+            report['producer_stalled_drops'] = stalled_drops
+            report['ingest_records'] = INGEST_RECORDS
             t7, n7 = timed(lambda: gui_refresh_new(store, sid, left, right, 900), args.runs)
             report['seam_30s_refresh_ms'] = {'runs': args.runs, 'median': round(statistics.median(t7), 3),
                                              'p95': round(percentile(t7, .95), 3), 'rows': n7}
@@ -226,6 +277,12 @@ def main(argv=None):
         d = report[key]
         print('  %-38s median %8.3f ms   p95 %8.3f ms   rows %s'
               % (label, d['median'], d['p95'], d.get('rows', '-')))
+    print('  ingest %d events, old one-commit-per-event path: %s ms' % (report['ingest_records'], report['ingest_old_ms']))
+    print('  ingest %d events, bounded writer (finalised=%s, rows=%s): %s ms'
+          % (report['ingest_records'], report['ingest_writer_ok'], report['ingest_writer_rows'],
+             report['ingest_writer_ms']))
+    print('  producer time with the writer stalled (5000 puts): %s ms, dropped %s'
+          % (report['producer_stalled_ms'], report['producer_stalled_drops']))
     print('  whole-session window at a 900 px width:', report['whole_session_window'])
     print('  window sample plan:', report['window_plan'])
     print('  window event plan: ', report['window_event_plan'])

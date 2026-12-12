@@ -15,12 +15,14 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from ingest import Writer
+
 VERSION = '0.2.0'
 GPU_FIELDS = 'uuid,pci.bus_id,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw'
 MAX_BODY = 1_000_000
 MAX_LINE = 512_000
 MAX_SECONDS = 8 * 60 * 60
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 ROLLUP_SECONDS = 10.0
 MAX_WINDOW_ROWS = 40_000
 MAX_WINDOW_EVENTS = 4_000
@@ -133,7 +135,39 @@ def _to_3(db):
     db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','3')")
 
 
-MIGRATIONS = {1: _to_1, 2: _to_2, 3: _to_3}
+def _to_4(db):
+    """Version 4: per-source health and a coverage ledger beside the capture."""
+    db.execute('CREATE TABLE IF NOT EXISTS sources(session INTEGER NOT NULL, source TEXT NOT NULL, '
+               'state TEXT NOT NULL, detail TEXT, last_success REAL, last_attempt REAL, '
+               'drops INTEGER NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 0, '
+               'events INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL, '
+               'PRIMARY KEY(session,source))')
+    db.execute('CREATE TABLE IF NOT EXISTS coverage(session INTEGER NOT NULL, source TEXT NOT NULL, '
+               'lo REAL NOT NULL, hi REAL NOT NULL, samples INTEGER NOT NULL DEFAULT 0, '
+               'events INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,source,lo))')
+    # Seed from what is already saved. This claims only that data exists in that
+    # window; it does not claim the collector was healthy at the time.
+    for (sid,) in db.execute('SELECT id FROM sessions').fetchall():
+        row = db.execute('SELECT min(t),max(t),count(*) FROM samples WHERE session=?', (sid,)).fetchone()
+        if row and row[0] is not None:
+            db.execute('INSERT OR IGNORE INTO sources(session,source,state,detail,last_success,last_attempt,'
+                       'drops,samples,events,updated) VALUES(?,?,?,?,?,?,0,?,0,?)',
+                       (sid, 'NVIDIA', 'stopped', 'backfilled from existing samples', row[1], row[1],
+                        row[2], time.time()))
+            db.execute('INSERT OR IGNORE INTO coverage(session,source,lo,hi,samples,events) VALUES(?,?,?,?,?,0)',
+                       (sid, 'NVIDIA', row[0], row[1], row[2]))
+        for (src,) in db.execute('SELECT DISTINCT source FROM events WHERE session=?', (sid,)).fetchall():
+            r = db.execute('SELECT min(t),max(t),count(*) FROM events WHERE session=? AND source=?',
+                           (sid, src)).fetchone()
+            db.execute('INSERT OR IGNORE INTO sources(session,source,state,detail,last_success,last_attempt,'
+                       'drops,samples,events,updated) VALUES(?,?,?,?,?,?,0,0,?,?)',
+                       (sid, src, 'stopped', 'backfilled from existing events', r[1], r[1], r[2], time.time()))
+            db.execute('INSERT OR IGNORE INTO coverage(session,source,lo,hi,samples,events) VALUES(?,?,?,?,0,?)',
+                       (sid, src, r[0], r[1], r[2]))
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','4')")
+
+
+MIGRATIONS = {1: _to_1, 2: _to_2, 3: _to_3, 4: _to_4}
 
 
 def default_db():
@@ -161,7 +195,10 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
-        self.db = sqlite3.connect(self.path, timeout=5)
+        # The ingest writer is the single owner of this connection and serialises every
+        # statement, so the connection is opened for its thread even though the Recorder
+        # creates it on the caller's thread.
+        self.db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA busy_timeout=5000')
         self.db.execute('PRAGMA foreign_keys=ON')
@@ -220,8 +257,7 @@ class Store:
 
     def finish(self, sid, duration):
         with self.db:
-            self.db.execute('UPDATE sessions SET end=?,duration=? WHERE id=?',
-                            (time.time(), max(duration, 0), sid))
+            self._finish(sid, duration)
 
     def sessions(self):
         return self.db.execute('SELECT * FROM sessions ORDER BY id DESC LIMIT 500').fetchall()
@@ -246,19 +282,86 @@ class Store:
             'SELECT max(t) FROM (SELECT max(t) AS t FROM samples WHERE session=? UNION ALL '
             'SELECT max(t) AS t FROM events WHERE session=?)', (sid, sid)).fetchone()[0] or 0
 
-    def write_readings(self, sid, t, records):
+    def _insert_readings(self, sid, t, records, gap=5.0):
+        """No commit here: the writer owns the transaction."""
         bucket = int(t // ROLLUP_SECONDS) * ROLLUP_SECONDS
+        self.db.executemany('INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)',
+                            [(sid, t, *r) for r in records])
+        self.db.executemany('INSERT OR IGNORE INTO devices(session,gpu,bus,name) VALUES (?,?,?,?)',
+                            [(sid, r[0], r[1], r[2]) for r in records])
+        # Keep this bucket exact. Only the rows in one bucket are read, so the cost
+        # stays small even at a fast sampling interval.
+        _refresh_rollups(self.db, sid, bucket, bucket + ROLLUP_SECONDS)
+        self.db.execute('INSERT INTO rollup_cover(session,lo,hi) VALUES(?,?,?) '
+                        'ON CONFLICT(session) DO UPDATE SET lo=min(lo,excluded.lo), hi=max(hi,excluded.hi)',
+                        (sid, bucket, bucket + ROLLUP_SECONDS))
+        self.db.execute('UPDATE sources SET last_success=?, last_attempt=? WHERE session=? AND source=?',
+                        (t, t, sid, 'NVIDIA'))
+        self._note_coverage(sid, 'NVIDIA', t, gap, samples=len(records))
+
+    def write_readings(self, sid, t, records, gap=5.0):
         with self.db:
-            self.db.executemany('INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)',
-                                [(sid, t, *r) for r in records])
-            self.db.executemany('INSERT OR IGNORE INTO devices(session,gpu,bus,name) VALUES (?,?,?,?)',
-                                [(sid, r[0], r[1], r[2]) for r in records])
-            # Keep this bucket exact. Only the rows in one bucket are read, so the cost
-            # stays small even at a fast sampling interval.
-            _refresh_rollups(self.db, sid, bucket, bucket + ROLLUP_SECONDS)
-            self.db.execute('INSERT INTO rollup_cover(session,lo,hi) VALUES(?,?,?) '
-                            'ON CONFLICT(session) DO UPDATE SET lo=min(lo,excluded.lo), hi=max(hi,excluded.hi)',
-                            (sid, bucket, bucket + ROLLUP_SECONDS))
+            self._insert_readings(sid, t, records, gap)
+
+    def _insert_event(self, sid, t, source, kind, text, latency=None, event_key=None, gap=60.0):
+        cur = self.db.execute('INSERT OR IGNORE INTO events(session,t,source,kind,text,latency,event_key) '
+                              'VALUES (?,?,?,?,?,?,?)',
+                              (sid, max(t, 0), source, kind, clean(text, 240), latency, event_key))
+        if cur.rowcount:
+            self._note_coverage(sid, source, max(t, 0), gap, events=1)
+
+    def _note_coverage(self, sid, source, t, gap, samples=0, events=0):
+        """Extend the last coverage row when it is close, otherwise open a new one."""
+        row = self.db.execute('SELECT rowid AS rid, hi FROM coverage WHERE session=? AND source=? '
+                              'ORDER BY hi DESC LIMIT 1', (sid, source)).fetchone()
+        if row is not None and t - row['hi'] <= gap and row['hi'] - t <= gap:
+            self.db.execute('UPDATE coverage SET lo=min(lo,?), hi=max(hi,?), samples=samples+?, '
+                            'events=events+? WHERE rowid=?', (t, t, samples, events, row['rid']))
+        else:
+            self.db.execute('INSERT INTO coverage(session,source,lo,hi,samples,events) VALUES(?,?,?,?,?,?)',
+                            (sid, source, t, t, samples, events))
+
+    def _note_source(self, sid, source, state, detail=None):
+        now = time.time()
+        self.db.execute('INSERT INTO sources(session,source,state,detail,last_success,last_attempt,'
+                        'drops,samples,events,updated) VALUES(?,?,?,?,NULL,?,0,0,0,?) '
+                        'ON CONFLICT(session,source) DO UPDATE SET state=excluded.state, '
+                        'detail=excluded.detail, last_attempt=excluded.last_attempt, updated=excluded.updated',
+                        (sid, source, state, clean(detail, 180) if detail else None, now, now))
+
+    def note_source(self, sid, source, state, detail=None):
+        with self.db:
+            self._note_source(sid, source, state, detail)
+
+    def source_states(self, sid):
+        return self.db.execute('SELECT * FROM sources WHERE session=? ORDER BY source', (sid,)).fetchall()
+
+    def coverage(self, sid):
+        return self.db.execute('SELECT * FROM coverage WHERE session=? ORDER BY source,lo', (sid,)).fetchall()
+
+    def _finish(self, sid, duration):
+        self.db.execute('UPDATE sessions SET end=?,duration=? WHERE id=?',
+                        (time.time(), max(duration, 0), sid))
+
+    def _close_sources(self, sid, drops):
+        now = time.time()
+        drops = drops or {}
+        samples = self.db.execute('SELECT count(*) FROM samples WHERE session=?', (sid,)).fetchone()[0]
+        self.db.execute("INSERT INTO sources(session,source,state,detail,last_success,last_attempt,drops,"
+                        "samples,events,updated) VALUES(?,?,'stopped',NULL,NULL,?,?,?,0,?) "
+                        "ON CONFLICT(session,source) DO UPDATE SET "
+                        "state=CASE WHEN sources.state='error' THEN 'error' ELSE 'stopped' END, "
+                        "drops=excluded.drops, samples=excluded.samples, updated=excluded.updated",
+                        (sid, 'NVIDIA', now, drops.get('NVIDIA', 0), samples, now))
+        for (src,) in self.db.execute('SELECT DISTINCT source FROM events WHERE session=?', (sid,)).fetchall():
+            count = self.db.execute('SELECT count(*) FROM events WHERE session=? AND source=?',
+                                    (sid, src)).fetchone()[0]
+            self.db.execute("INSERT INTO sources(session,source,state,detail,last_success,last_attempt,"
+                            "drops,samples,events,updated) VALUES(?,?,'stopped',NULL,NULL,?,?,0,?,?) "
+                            "ON CONFLICT(session,source) DO UPDATE SET "
+                            "state=CASE WHEN sources.state='error' THEN 'error' ELSE 'stopped' END, "
+                            "drops=excluded.drops, events=excluded.events, updated=excluded.updated",
+                            (sid, src, now, drops.get(src, 0), count, now))
 
     def rebuild_rollups(self, sid=None):
         with self.db:
@@ -343,8 +446,7 @@ class Store:
 
     def event(self, sid, t, source, kind, text, latency=None, event_key=None):
         with self.db:
-            self.db.execute('INSERT OR IGNORE INTO events(session,t,source,kind,text,latency,event_key) VALUES (?,?,?,?,?,?,?)',
-                            (sid, max(t,0), source, kind, clean(text,240), latency, event_key))
+            self._insert_event(sid, t, source, kind, text, latency, event_key)
 
 
 class WindowCache:
@@ -506,11 +608,18 @@ class Recorder:
         self.stopped_at = None
         self.error = None
         self.live_connection = None
+        self.coverage_gap = max(3 * setup.interval, 5.0)
+        self.worker_names = ['NVIDIA'] + [s for s, _ in setup.services]
         store = Store(db_path)
         try:
             self.sid = store.start(name, self.started_wall, setup.interval, sources=[s for s,_ in setup.services])
-        finally:
+        except Exception:
             store.close()
+            raise
+        # One writer owns the connection from here on. Collectors only queue jobs.
+        self.writer = Writer(store)
+        for source in self.worker_names:
+            self.writer.state(self.sid, source, 'starting')
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -528,19 +637,20 @@ class Recorder:
             try: sock.shutdown(2)
             except OSError: pass
 
-    def fail(self, error):
-        self.error = clean(error,180)
-        self.stop()
-
-    def guard(self, fn, *args):
-        try: fn(*args)
-        except Exception as e: self.fail(e)
+    def guard(self, name, fn, *args):
+        """A broken collector is recorded against its own source, not the capture."""
+        try:
+            fn(*args)
+        except Exception as e:
+            self.writer.state(self.sid, name, 'error', str(e))
 
     def run(self):
-        workers = [('GPU', threading.Thread(target=self.guard, args=(self.gpu_loop,), daemon=True))]
+        workers = [('NVIDIA', threading.Thread(target=self.guard,
+                                               args=('NVIDIA', self.gpu_loop), daemon=True))]
         for source, origin in self.setup.services:
             fn = self.temu_loop if source == 'Temu Borg' else self.models_loop
-            workers.append((source, threading.Thread(target=self.guard, args=(fn,source,origin), daemon=True)))
+            workers.append((source, threading.Thread(target=self.guard,
+                                                     args=(source, fn, source, origin), daemon=True)))
         for _, worker in workers: worker.start()
         try:
             self.stop_event.wait(MAX_SECONDS)
@@ -551,101 +661,139 @@ class Recorder:
             for _, worker in workers:
                 worker.join(max(0.0, deadline - time.monotonic()))
             lagging = [name for name, worker in workers if worker.is_alive()]
-            store = Store(self.db_path)
-            try:
-                store.event(self.sid,self.elapsed(),'Session','stop','Recording stopped')
-                for name in lagging:
-                    store.event(self.sid,self.elapsed(),'Session','stop_partial',
-                                name+' collector did not stop in time; saved data is kept')
-                store.finish(self.sid,self.elapsed())
-            finally: store.close()
+            for name in lagging:
+                self.writer.state(self.sid, name, 'partial', 'collector did not stop in time')
+            self.writer.finish(self.sid, self.elapsed(), self.writer.drops, lagging)
+            if not self.writer.close(8.0):
+                self.error = self.error or 'The capture was not written completely.'
+            elif self.writer.failed is not None:
+                self.error = clean(self.writer.failed, 180)
         except Exception as e:
             self.error = clean(e,180)
         finally:
             self.done.set()
 
     def gpu_loop(self):
-        store = Store(self.db_path)
-        last_error = None
-        try:
-            while not self.stop_event.is_set():
-                begin = time.monotonic()
-                rows, error = self.gpu_sampler()
-                if self.stop_event.is_set(): break
-                t = self.elapsed()
-                if rows:
-                    store.write_readings(self.sid,t,rows)
-                if error and error != last_error:
-                    store.event(self.sid,t,'NVIDIA','unavailable',error)
-                elif not error and last_error:
-                    store.event(self.sid,t,'NVIDIA','online','GPU readings resumed')
-                last_error = error
-                self.stop_event.wait(max(0,self.setup.interval-(time.monotonic()-begin)))
-        finally:
-            store.close()
+        last_error, state = None, None
+        while not self.stop_event.is_set():
+            begin = time.monotonic()
+            rows, error = self.gpu_sampler()
+            if self.stop_event.is_set(): break
+            t = self.elapsed()
+            if rows:
+                if not self.writer.samples(self.sid, t, rows, self.coverage_gap):
+                    self.writer.state(self.sid, 'NVIDIA', 'lagging', 'writer queue was full')
+                if state != 'ok':
+                    self.writer.state(self.sid, 'NVIDIA', 'ok')
+                    if state == 'error':
+                        self.writer.event(self.sid, t, 'NVIDIA', 'online', 'GPU readings resumed')
+                    state = 'ok'
+            if error and error != last_error:
+                self.writer.event(self.sid, t, 'NVIDIA', 'unavailable', error)
+                self.writer.state(self.sid, 'NVIDIA', 'error', error)
+                state = 'error'
+            last_error = error
+            self.stop_event.wait(max(0,self.setup.interval-(time.monotonic()-begin)))
 
     def models_loop(self, source, origin):
-        store = Store(self.db_path)
-        previous, last_error = None, None
-        try:
-            while not self.stop_event.is_set():
-                try:
-                    current = poll_models(source,origin)
-                    if self.stop_event.is_set(): break
-                    t = self.elapsed()
-                    if previous is None or last_error:
-                        store.event(self.sid,t,source,'online','Connected · '+('loaded: '+', '.join(sorted(current)) if current else 'no models loaded'))
-                    else:
-                        for name in sorted(current - previous):
-                            store.event(self.sid,t,source,'model_load','Model loaded · '+name)
-                        for name in sorted(previous - current):
-                            store.event(self.sid,t,source,'model_unload','Model unloaded · '+name)
-                    previous, last_error = current, None
-                except (OSError, ValueError, http.client.HTTPException, ProviderError) as e:
-                    message = str(e) if isinstance(e,ProviderError) else 'Local model API unreachable or returned invalid data.'
-                    if not self.stop_event.is_set() and message != last_error:
-                        store.event(self.sid,self.elapsed(),source,'unavailable',message)
-                    last_error = message
-                self.stop_event.wait(3)
-        finally: store.close()
+        previous, last_error, state = None, None, None
+        while not self.stop_event.is_set():
+            try:
+                current = poll_models(source,origin)
+                if self.stop_event.is_set(): break
+                t = self.elapsed()
+                if previous is None or last_error:
+                    self.writer.event(self.sid,t,source,'online','Connected · '+('loaded: '+', '.join(sorted(current)) if current else 'no models loaded'))
+                else:
+                    for name in sorted(current - previous):
+                        self.writer.event(self.sid,t,source,'model_load','Model loaded · '+name)
+                    for name in sorted(previous - current):
+                        self.writer.event(self.sid,t,source,'model_unload','Model unloaded · '+name)
+                if state != 'ok':
+                    self.writer.state(self.sid, source, 'ok')
+                    state = 'ok'
+                previous, last_error = current, None
+            except (OSError, ValueError, http.client.HTTPException, ProviderError) as e:
+                message = str(e) if isinstance(e,ProviderError) else 'Local model API unreachable or returned invalid data.'
+                if not self.stop_event.is_set() and message != last_error:
+                    self.writer.event(self.sid,self.elapsed(),source,'unavailable',message)
+                if state != 'error':
+                    self.writer.state(self.sid, source, 'error', message)
+                    state = 'error'
+                last_error = message
+            self.stop_event.wait(3)
 
     def temu_loop(self, source, origin):
-        store = Store(self.db_path)
-        last_error, delay = None, 1
-        try:
-            while not self.stop_event.is_set():
-                conn = connection(origin,18)
-                self.live_connection = conn
-                try:
-                    conn.request('GET', COLLECTORS[source][1], headers={**headers(source),'Accept':'text/event-stream'})
-                    resp = conn.getresponse()
-                    check_status(resp)
-                    if 'text/event-stream' not in resp.getheader('Content-Type','').lower():
-                        raise ProviderError('This endpoint does not expose Temu Borg’s event stream.')
-                    if not self.stop_event.is_set():
-                        store.event(self.sid,self.elapsed(),source,'online','Connected to inference event stream')
-                    last_error, delay = None, 1
-                    while not self.stop_event.is_set():
-                        line = resp.readline(MAX_LINE+1)
-                        if not line: raise ProviderError('Inference stream disconnected; reconnecting.')
-                        if len(line)>MAX_LINE: raise ProviderError('Event exceeded the telemetry size limit.')
-                        if not line.startswith(b'data:'): continue
-                        try: event = safe_inference_event(json.loads(line[5:]),self.started_wall,self.elapsed())
-                        except (UnicodeError,ValueError,TypeError): continue
-                        if event and not self.stop_event.is_set():
-                            t,kind,msg,latency,key = event
-                            store.event(self.sid,t,source,kind,msg,latency,key)
-                except (OSError, ValueError, http.client.HTTPException, ProviderError) as e:
-                    message = str(e) if isinstance(e, ProviderError) else 'Inference stream unavailable; reconnecting.'
-                    if not self.stop_event.is_set() and message!=last_error:
-                        store.event(self.sid,self.elapsed(),source,'unavailable',message)
-                    last_error = message
-                finally:
-                    conn.close()
-                    self.live_connection = None
-                self.stop_event.wait(delay)
-                delay = min(delay*2, 12)
-        finally: store.close()
+        last_error, delay, state = None, 1, None
+        while not self.stop_event.is_set():
+            conn = connection(origin,18)
+            self.live_connection = conn
+            try:
+                conn.request('GET', COLLECTORS[source][1], headers={**headers(source),'Accept':'text/event-stream'})
+                resp = conn.getresponse()
+                check_status(resp)
+                if 'text/event-stream' not in resp.getheader('Content-Type','').lower():
+                    raise ProviderError('This endpoint does not expose Temu Borg’s event stream.')
+                if not self.stop_event.is_set():
+                    self.writer.event(self.sid,self.elapsed(),source,'online','Connected to inference event stream')
+                    self.writer.state(self.sid, source, 'ok')
+                    state = 'ok'
+                last_error, delay = None, 1
+                while not self.stop_event.is_set():
+                    line = resp.readline(MAX_LINE+1)
+                    if not line: raise ProviderError('Inference stream disconnected; reconnecting.')
+                    if len(line)>MAX_LINE: raise ProviderError('Event exceeded the telemetry size limit.')
+                    if not line.startswith(b'data:'): continue
+                    try: event = safe_inference_event(json.loads(line[5:]),self.started_wall,self.elapsed())
+                    except (UnicodeError,ValueError,TypeError): continue
+                    if event and not self.stop_event.is_set():
+                        t,kind,msg,latency,key = event
+                        self.writer.event(self.sid,t,source,kind,msg,latency,key)
+            except (OSError, ValueError, http.client.HTTPException, ProviderError) as e:
+                message = str(e) if isinstance(e, ProviderError) else 'Inference stream unavailable; reconnecting.'
+                if not self.stop_event.is_set() and message!=last_error:
+                    self.writer.event(self.sid,self.elapsed(),source,'unavailable',message)
+                if state != 'error':
+                    self.writer.state(self.sid, source, 'error', message)
+                    state = 'error'
+                last_error = message
+            finally:
+                conn.close()
+                self.live_connection = None
+            self.stop_event.wait(delay)
+            delay = min(delay*2, 12)
+
+
+def capture_status(store, sid):
+    """Headless result: 0 healthy, 4 partial evidence, 5 no measurement, 1 failure."""
+    session = store.session(sid)
+    if session is None or session['end'] is None:
+        return 1
+    samples = store.db.execute('SELECT count(*) FROM samples WHERE session=?', (sid,)).fetchone()[0]
+    if not samples:
+        return 5
+    states = store.source_states(sid)
+    for row in states:
+        if row['state'] not in ('ok', 'stopped') or (row['drops'] or 0):
+            return 4
+    return 0
+
+
+def source_summary(store, sid):
+    """One honest line per source for the CLI and the desktop status bar."""
+    lines = []
+    for row in store.source_states(sid):
+        parts = [row['source'], row['state']]
+        if row['state'] == 'error' and row['detail']:
+            parts.append('(' + row['detail'] + ')')
+        if row['samples']:
+            parts.append('%d samples' % row['samples'])
+        if row['events']:
+            parts.append('%d events' % row['events'])
+        if row['drops']:
+            parts.append('%d dropped' % row['drops'])
+        lines.append(' '.join(parts))
+    return lines
 
 
 def add_demo(store):

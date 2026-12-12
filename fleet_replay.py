@@ -11,7 +11,8 @@ import sys
 import time
 
 from replay_core import (COLLECTORS, Recorder, Setup, SchemaTooNew, Store, VERSION, WindowCache,
-                         add_demo, bucket_series, default_db, export_csv, validate_origin)
+                         add_demo, bucket_series, capture_status, default_db, export_csv,
+                         source_summary, validate_origin)
 
 BG, PANEL, RAISED = '#0b1018','#111a27','#162233'
 TEXT, MUTED, DIM, GRID = '#e6edf6','#a0b0c6','#788ca6','#27374b'
@@ -122,6 +123,8 @@ def run_gui(path, options):
             self.state.pack(side='right')
             self.clock=self.label(work,bg=PANEL,fg=CYAN,font=('TkFixedFont',17,'bold'),text='00:00.0')
             self.clock.pack(fill='x',pady=(5,1))
+            self.source_line=self.label(work,bg=PANEL,fg=DIM,font=('TkDefaultFont',8),text='Sources: —')
+            self.source_line.pack(fill='x')
 
             chart=tk.Frame(work,bg=BG)
             chart.pack(fill='both',expand=True,pady=(4,5))
@@ -209,6 +212,8 @@ def run_gui(path, options):
             self.devices=[d['gpu'] for d in devices]
             self.names={d['gpu']:d['name'] for d in devices}
             self.pci={d['gpu']:d['bus'].removeprefix('00000000:') for d in devices}
+            summary=source_summary(self.store,self.sid)
+            if summary: self.source_line.config(text='Sources  ·  '+'  ·  '.join(summary))
             end=self.revision
             live=self.rec and self.rec.sid==self.sid and not self.rec.done.is_set()
             self.duration=max(end,self.rec.elapsed() if live else (self.selected['duration'] or 0))
@@ -567,10 +572,13 @@ def main(argv=None):
             s=Store(opt.db)
             try:
                 print(f'Capture {rec.sid}: {len(s.readings(rec.sid))} GPU samples, {len(s.events(rec.sid))} events')
+                for line in source_summary(s, rec.sid): print('  '+line)
                 for e in s.events(rec.sid):
-                    if e['kind']=='unavailable': print(f"{e['source']}: {e['text']}",file=sys.stderr)
+                    if e['kind'] in ('unavailable','stop_partial'): print(f"{e['source']}: {e['text']}",file=sys.stderr)
+                status=capture_status(s, rec.sid)
             finally: s.close()
             if rec.error: raise RuntimeError(rec.error)
+            return status
         else:
             run_gui(opt.db,opt)
     except SchemaTooNew as e:

@@ -11,7 +11,7 @@ Status words: `not started` · `in progress` · `verified (fixture)` ·
 | --- | --- | --- | --- | --- |
 | §1 | Baseline gate: pin HEAD, recheck findings, tests, benchmark, launch | baseline_auditor | verified (fixture) | `docs/BASELINE.md` records the SHA, commands, numbers and unverified risks |
 | §3 | Versioned schema + v0.1 migration ledger | storage_migration | verified (fixture) | done: `meta` ledger, 0→1→2, backup before upgrade, newer schema refused |
-| §3 | Bounded ingest, one writer, per-source coverage ledger | capture_runtime | not started | queue-full and slow-writer tests pass; a stopped source never ends GPU capture |
+| §3 | Bounded ingest, one writer, per-source coverage ledger | capture_runtime | verified (fixture) | one queue + urgent lane, drops counted per source, `sources` and `coverage` tables, CLI status codes 0/4/5 |
 | §3 | Explicit stop/pause/recovery states + CLI statuses | capture_runtime | in progress | one shared 6 s stop deadline and a `stop_partial` note are done; pause/resume and distinct CLI statuses still open |
 | §3 | Clock, identity and quality flags on every observation | time_and_identity | not started | late, reordered and future-stamped events keep their reported time and a quality flag |
 | §7 | Indexed viewport queries, bounded cache | viewport_queries | in progress | window, envelope, nearest-event and cache seam done and measured; keyset paging for the event list still open |

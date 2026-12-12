@@ -233,13 +233,44 @@ items, on an eight-hour synthetic capture.
 - A copy of the installed capture database opened as schema 2 without error. It
   holds no sessions, so no backup was made, which is correct.
 
+### Bounded writer, source state and coverage ledger (schema 4)
+
+Before this step each collector opened its own SQLite connection and committed
+its own rows, and a provider that raised ended the whole capture.
+
+Now:
+
+- One `ingest.Writer` thread owns the connection and applies jobs in batches
+  inside one transaction. Collectors only queue work.
+- The queue is bounded (4,000 jobs). A full queue drops the newest sample and
+  counts the drop per source. Markers, errors and source-state changes use a
+  separate 512-slot lane that the writer always drains first, so a saturated
+  sample lane cannot lose a user marker. Both have tests.
+- `sources` holds one row per capture per provider: state, detail, last success,
+  last attempt, drops, sample and event counts. `coverage` holds one row per
+  uninterrupted window per provider, so a gap is a missing row, not a zero.
+- A collector exception is recorded against that source. The GPU lane keeps
+  recording.
+- Headless captures return 0 healthy, 4 partial, 5 nothing measured, 1 failure,
+  3 schema too new, and print one line per source.
+
+| Work | Before | After |
+| --- | --- | --- |
+| 2,000 events written | 21.5 ms (one commit per event) | 13.3 ms (batched, finalised) |
+| Producer time with the writer stalled | blocked until the write returned | 3.0 ms for 5,000 puts, 4,500 dropped and counted |
+
+Checked end to end on this machine: a 4 s GPU-only capture returns 0; the same
+capture with a dead provider returns 4 and shows `Temu Borg error (Inference
+stream unavailable; reconnecting.)`; both write schema 4 with `sources` and
+`coverage` rows. `python3 -m pytest tests -q` → **21 passed**.
+
 ### Stop and install
 
 - All collectors now share one 6 s stop deadline instead of 21 s each in turn.
   A collector that misses the deadline is named in a `stop_partial` event, and
   the capture is still finalised. A test stops a capture whose provider never
   answers and gets a saved capture in under 10 s.
-- The local per-user install was upgraded from the 0.1.0 copy to this build:
+- The local per-user install was upgraded from the 0.1.0 copy to the 0.2.0 build:
   `/usr/bin/install.sh` placed both source files, the menu entry and the desktop
   shortcut. The installed copy matches the repository file by file, reports
   `0.2.0`, and writes a schema 3 capture with 26 rollup rows on a temporary
