@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 base="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-dst=${1:-"$base/fleet-replay_0.1.0_all.deb"}
+dst=${1:-"$base/fleet-replay_0.2.0_all.deb"}
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir -p "$tmp/DEBIAN" "$tmp/usr/bin" "$tmp/usr/lib/fleet-replay" "$tmp/usr/share/applications" "$tmp/usr/share/icons/hicolor/scalable/apps"
 cat > "$tmp/DEBIAN/control" <<'CTRL'
 Package: fleet-replay
-Version: 0.1.0
+Version: 0.2.0
 Section: utils
 Priority: optional
 Architecture: all

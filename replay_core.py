@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from collections import OrderedDict
 from dataclasses import dataclass
 import http.client
 import json
@@ -14,17 +15,22 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 GPU_FIELDS = 'uuid,pci.bus_id,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw'
 MAX_BODY = 1_000_000
 MAX_LINE = 512_000
 MAX_SECONDS = 8 * 60 * 60
+SCHEMA_VERSION = 3
+ROLLUP_SECONDS = 10.0
+MAX_WINDOW_ROWS = 40_000
+MAX_WINDOW_EVENTS = 4_000
 COLLECTORS = {
     'LM Studio': (1234, '/api/v1/models', 'FLEET_REPLAY_LM_STUDIO_TOKEN'),
     'Ollama': (11434, '/api/ps', None),
     'Temu Borg': (5173, '/api/swarm/tail', 'FLEET_REPLAY_TEMU_TOKEN'),
 }
 NVIDIA_TIMEOUT = 2.5
+WORKER_STOP_SECONDS = 6.0
 EVENT_KINDS = {
     'inference_dispatch': 'Request dispatched',
     'inference_complete': 'Request completed',
@@ -50,6 +56,84 @@ CREATE TABLE IF NOT EXISTS events(
 );
 CREATE INDEX IF NOT EXISTS events_time ON events(session,t,id);
 """
+
+
+class SchemaTooNew(RuntimeError):
+    """The capture was written by a newer Fleet Replay."""
+
+
+def schema_version(db):
+    try:
+        row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    except sqlite3.OperationalError:
+        return 0
+    try:
+        return int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _to_1(db):
+    """Version 1: a ledger row beside the v0.1 tables. No capture data is changed."""
+    db.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','1')")
+
+
+def _to_2(db):
+    """Version 2: stable per-session device identity, backfilled from what v0.1 recorded."""
+    db.execute('CREATE TABLE IF NOT EXISTS devices(session INTEGER NOT NULL, gpu TEXT NOT NULL, '
+               'bus TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(session,gpu))')
+    db.execute('INSERT OR IGNORE INTO devices(session,gpu,bus,name) '
+               'SELECT session,gpu,bus,name FROM samples GROUP BY session,gpu')
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','2')")
+
+
+ROLLUP_COLUMNS = ('rollups(session,gpu,bucket,t0,t1,n,util_lo,util_hi,used_lo,used_hi,total,'
+                  'temp_lo,temp_hi,watts_lo,watts_hi)')
+ROLLUP_SELECT = ('SELECT ?,gpu,CAST(t/? AS INTEGER) AS bucket,min(t),max(t),count(*),min(util),max(util),min(used),'
+                 'max(used),max(total),min(temp),max(temp),min(watts),max(watts) FROM samples '
+                 'WHERE session=? AND t>=? AND t<? GROUP BY gpu,bucket')
+ROLLUP_UPDATE = ('ON CONFLICT(session,gpu,bucket) DO UPDATE SET t0=excluded.t0,t1=excluded.t1,n=excluded.n,'
+                 'util_lo=excluded.util_lo,util_hi=excluded.util_hi,used_lo=excluded.used_lo,'
+                 'used_hi=excluded.used_hi,total=excluded.total,temp_lo=excluded.temp_lo,'
+                 'temp_hi=excluded.temp_hi,watts_lo=excluded.watts_lo,watts_hi=excluded.watts_hi')
+
+
+def _refresh_rollups(db, sid, lo, hi):
+    """Recompute every rollup bucket that sample times in [lo,hi) touch."""
+    db.execute('INSERT INTO ' + ROLLUP_COLUMNS + ' ' + ROLLUP_SELECT + ' ' + ROLLUP_UPDATE,
+               (sid, ROLLUP_SECONDS, sid, lo, hi))
+
+
+def rebuild_rollups(db, sid):
+    """Full, deterministic rebuild for one session. Used by migration and repair."""
+    db.execute('DELETE FROM rollups WHERE session=?', (sid,))
+    db.execute('DELETE FROM rollup_cover WHERE session=?', (sid,))
+    row = db.execute('SELECT min(t),max(t) FROM samples WHERE session=?', (sid,)).fetchone()
+    if row is None or row[0] is None:
+        return 0
+    _refresh_rollups(db, sid, row[0] - 1, row[1] + 1)
+    db.execute('INSERT OR REPLACE INTO rollup_cover(session,lo,hi) VALUES(?,?,?)',
+               (sid, math.floor(row[0] / ROLLUP_SECONDS) * ROLLUP_SECONDS,
+                math.ceil(row[1] / ROLLUP_SECONDS) * ROLLUP_SECONDS))
+    return db.execute('SELECT count(*) FROM rollups WHERE session=?', (sid,)).fetchone()[0]
+
+
+def _to_3(db):
+    """Version 3: fixed-width min/max buckets so a wide view never reads every sample."""
+    db.execute('CREATE TABLE IF NOT EXISTS rollups(session INTEGER NOT NULL, gpu TEXT NOT NULL, '
+               'bucket INTEGER NOT NULL, t0 REAL NOT NULL, t1 REAL NOT NULL, n INTEGER NOT NULL, '
+               'util_lo REAL, util_hi REAL, used_lo REAL, used_hi REAL, total REAL, '
+               'temp_lo REAL, temp_hi REAL, watts_lo REAL, watts_hi REAL, '
+               'PRIMARY KEY(session,gpu,bucket))')
+    db.execute('CREATE TABLE IF NOT EXISTS rollup_cover(session INTEGER PRIMARY KEY, '
+               'lo REAL NOT NULL, hi REAL NOT NULL)')
+    for (sid,) in db.execute('SELECT id FROM sessions').fetchall():
+        rebuild_rollups(db, sid)
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','3')")
+
+
+MIGRATIONS = {1: _to_1, 2: _to_2, 3: _to_3}
 
 
 def default_db():
@@ -83,6 +167,46 @@ class Store:
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript(SCHEMA)
+        self.backup_path = None
+        self.schema_version = self.migrate()
+
+    def migrate(self):
+        version = schema_version(self.db)
+        if version > SCHEMA_VERSION:
+            self.db.close()
+            raise SchemaTooNew('This capture was written by a newer Fleet Replay (schema %d). '
+                               'Update the app before you open it.' % version)
+        if version < SCHEMA_VERSION:
+            if self.has_captures():
+                self.backup(version)
+            for target in range(version + 1, SCHEMA_VERSION + 1):
+                with self.db:
+                    MIGRATIONS[target](self.db)
+            try:
+                self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            except sqlite3.Error:
+                pass
+        return SCHEMA_VERSION
+
+    def has_captures(self):
+        """A v0.1 database has rows but no version ledger; an empty new file has neither."""
+        try:
+            return bool(self.db.execute('SELECT 1 FROM sessions LIMIT 1').fetchone())
+        except sqlite3.OperationalError:
+            return False
+
+    def backup(self, version):
+        stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        target = self.path.with_name('%s.bak-v%d-%s' % (self.path.name, version, stamp))
+        dst = sqlite3.connect(target)
+        try:
+            # SQLite backup API: a consistent snapshot even while WAL writes are open.
+            self.db.backup(dst)
+        finally:
+            dst.close()
+        os.chmod(target, 0o600)
+        self.backup_path = target
+        return target
 
     def close(self):
         self.db.close()
@@ -123,14 +247,131 @@ class Store:
             'SELECT max(t) AS t FROM events WHERE session=?)', (sid, sid)).fetchone()[0] or 0
 
     def write_readings(self, sid, t, records):
+        bucket = int(t // ROLLUP_SECONDS) * ROLLUP_SECONDS
         with self.db:
             self.db.executemany('INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)',
                                 [(sid, t, *r) for r in records])
+            self.db.executemany('INSERT OR IGNORE INTO devices(session,gpu,bus,name) VALUES (?,?,?,?)',
+                                [(sid, r[0], r[1], r[2]) for r in records])
+            # Keep this bucket exact. Only the rows in one bucket are read, so the cost
+            # stays small even at a fast sampling interval.
+            _refresh_rollups(self.db, sid, bucket, bucket + ROLLUP_SECONDS)
+            self.db.execute('INSERT INTO rollup_cover(session,lo,hi) VALUES(?,?,?) '
+                            'ON CONFLICT(session) DO UPDATE SET lo=min(lo,excluded.lo), hi=max(hi,excluded.hi)',
+                            (sid, bucket, bucket + ROLLUP_SECONDS))
+
+    def rebuild_rollups(self, sid=None):
+        with self.db:
+            if sid is not None:
+                return rebuild_rollups(self.db, sid)
+            return sum(rebuild_rollups(self.db, row[0]) for row in
+                       self.db.execute('SELECT id FROM sessions').fetchall())
+
+    def devices(self, sid):
+        return self.db.execute('SELECT gpu,bus,name FROM devices WHERE session=? ORDER BY bus,gpu',
+                               (sid,)).fetchall()
+
+    def last_sample(self, sid):
+        """Newest sample time. Uses the (session,t) index, not a full scan."""
+        return self.db.execute('SELECT max(t) FROM samples WHERE session=?', (sid,)).fetchone()[0] or 0.0
+
+    def window(self, sid, left, right, limit=MAX_WINDOW_ROWS):
+        """Bounded, indexed samples for one viewport. Never returns the whole session by surprise."""
+        rows = self.db.execute('SELECT gpu,t,util,used,total,temp,watts FROM samples '
+                               'WHERE session=? AND t BETWEEN ? AND ? ORDER BY t,gpu LIMIT ?',
+                               (sid, left, right, limit + 1)).fetchall()
+        truncated = len(rows) > limit
+        return list(rows[:limit]), truncated
+
+    def events_window(self, sid, left, right, limit=MAX_WINDOW_EVENTS):
+        rows = self.db.execute('SELECT * FROM events WHERE session=? AND t BETWEEN ? AND ? '
+                               'ORDER BY t,id LIMIT ?', (sid, left, right, limit + 1)).fetchall()
+        return list(rows[:limit]), len(rows) > limit
+
+    def _cover(self, sid):
+        return self.db.execute('SELECT lo,hi FROM rollup_cover WHERE session=?', (sid,)).fetchone()
+
+    def rollups_cover(self, sid, left, right):
+        row = self._cover(sid)
+        return bool(row) and row['lo'] <= left + 1e-9 and row['hi'] >= right - 1e-9
+
+    def envelope(self, sid, left, right, bucket, source='auto'):
+        """One row per bucket per GPU: count, first/last time and min/max. Gaps stay gaps.
+
+        With source='auto' a wide range is answered from the 10 s rollup table when
+        that table covers the range, so the session rows are never read. Anything
+        narrower or partly uncovered falls back to the raw samples.
+        """
+        bucket = max(bucket, 0.001)
+        if source == 'auto':
+            cover = self._cover(sid)
+            usable = bool(cover) and bucket >= ROLLUP_SECONDS
+            source = 'rollups' if usable else 'samples'
+            if usable:
+                # The rollup table spans exactly the buckets that hold samples. Clamp to it
+                # instead of inventing points outside the recorded window.
+                left, right = max(left, cover['lo']), min(right, cover['hi'])
+        self.last_envelope_source = source
+        if source == 'rollups':
+            return list(self.db.execute(
+                'SELECT gpu, CAST((t0 - ?) / ? AS INTEGER) AS b, min(t0) AS t0, max(t1) AS t1, sum(n) AS n, '
+                'min(util_lo) AS util_lo, max(util_hi) AS util_hi, min(used_lo) AS used_lo, '
+                'max(used_hi) AS used_hi, max(total) AS total FROM rollups '
+                'WHERE session=? AND t1>=? AND t0<=? GROUP BY gpu,b ORDER BY gpu,b',
+                (left, bucket, sid, left, right)).fetchall())
+        return list(self.db.execute(
+            'SELECT gpu, CAST((t - ?) / ? AS INTEGER) AS b, min(t) AS t0, max(t) AS t1, count(*) AS n, '
+            'min(util) AS util_lo, max(util) AS util_hi, min(used) AS used_lo, max(used) AS used_hi, '
+            'max(total) AS total FROM samples WHERE session=? AND t BETWEEN ? AND ? '
+            'GROUP BY gpu, b ORDER BY gpu, b', (left, bucket, sid, left, right)).fetchall())
+
+    def events_near(self, sid, when, half=60, limit=5):
+        """The few events closest to one instant, without sorting the session."""
+        # The two arms do not overlap, so one event can never be listed twice.
+        query = ('SELECT * FROM (SELECT * FROM events WHERE session=? AND t BETWEEN ? AND ? '
+                 'ORDER BY t DESC LIMIT ?) UNION ALL '
+                 'SELECT * FROM (SELECT * FROM events WHERE session=? AND t > ? AND t <= ? '
+                 'ORDER BY t ASC LIMIT ?)')
+        rows = list(self.db.execute(query, (sid, when - half, when, limit, sid, when, when + half, limit)))
+        found, unique = set(), []
+        for row in sorted(rows, key=lambda r: (abs(r['t'] - when), r['t'])):
+            if row['id'] in found:
+                continue
+            found.add(row['id'])
+            unique.append(row)
+        return unique[:limit * 2]
 
     def event(self, sid, t, source, kind, text, latency=None, event_key=None):
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO events(session,t,source,kind,text,latency,event_key) VALUES (?,?,?,?,?,?,?)',
                             (sid, max(t,0), source, kind, clean(text,240), latency, event_key))
+
+
+class WindowCache:
+    """Small bounded cache of rendered viewports, keyed by session, revision and range."""
+
+    def __init__(self, size=12):
+        self.size = max(1, size)
+        self._items = OrderedDict()
+
+    def get(self, key):
+        if key in self._items:
+            self._items.move_to_end(key)
+            return self._items[key]
+        return None
+
+    def put(self, key, value):
+        self._items[key] = value
+        self._items.move_to_end(key)
+        while len(self._items) > self.size:
+            self._items.popitem(last=False)
+        return value
+
+    def clear(self):
+        self._items.clear()
+
+    def __len__(self):
+        return len(self._items)
 
 
 def parse_gpu(out):
@@ -296,18 +537,26 @@ class Recorder:
         except Exception as e: self.fail(e)
 
     def run(self):
-        workers = [threading.Thread(target=self.guard, args=(self.gpu_loop,), daemon=True)]
+        workers = [('GPU', threading.Thread(target=self.guard, args=(self.gpu_loop,), daemon=True))]
         for source, origin in self.setup.services:
             fn = self.temu_loop if source == 'Temu Borg' else self.models_loop
-            workers.append(threading.Thread(target=self.guard, args=(fn,source,origin), daemon=True))
-        for worker in workers: worker.start()
+            workers.append((source, threading.Thread(target=self.guard, args=(fn,source,origin), daemon=True)))
+        for _, worker in workers: worker.start()
         try:
             self.stop_event.wait(MAX_SECONDS)
             self.stop()
-            for worker in workers: worker.join(21)
+            # Every collector shares one deadline, so one stuck provider cannot hold
+            # the saved capture hostage for 21 s per source.
+            deadline = time.monotonic() + WORKER_STOP_SECONDS
+            for _, worker in workers:
+                worker.join(max(0.0, deadline - time.monotonic()))
+            lagging = [name for name, worker in workers if worker.is_alive()]
             store = Store(self.db_path)
             try:
                 store.event(self.sid,self.elapsed(),'Session','stop','Recording stopped')
+                for name in lagging:
+                    store.event(self.sid,self.elapsed(),'Session','stop_partial',
+                                name+' collector did not stop in time; saved data is kept')
                 store.finish(self.sid,self.elapsed())
             finally: store.close()
         except Exception as e:

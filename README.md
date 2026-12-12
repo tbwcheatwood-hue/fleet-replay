@@ -8,7 +8,7 @@ A standalone Linux desktop recorder and timeline for a two-GPU workstation. Home
 
 ## Download and install
 
-On Ubuntu/Debian, ensure `python3` and `python3-tk` are installed. Fleet Replay uses Python 3.10+ and no pip dependencies.
+On Ubuntu/Debian, ensure `python3` and `python3-tk` are installed. Fleet Replay uses Python 3.10+ and no pip dependencies. Both downloads below are version 0.2.0; `./run.sh --version` prints the same number.
 
 ### Desktop shortcut (recommended)
 
@@ -24,10 +24,10 @@ This is a per-user install. It adds **Fleet Replay** to your application menu, c
 
 ### Ubuntu/Debian package
 
-Download [fleet-replay_0.1.0_all.deb](downloads/fleet-replay_0.1.0_all.deb?raw=true). In the same folder as that file:
+Download [fleet-replay_0.2.0_all.deb](downloads/fleet-replay_0.2.0_all.deb?raw=true). In the same folder as that file:
 
 ```bash
-sudo apt install ./fleet-replay_0.1.0_all.deb
+sudo apt install ./fleet-replay_0.2.0_all.deb
 fleet-replay --example
 ```
 
@@ -67,7 +67,7 @@ Endpoints use normal HTTPS verification if HTTPS is configured. Tokens are not s
 
 ## Local data and CLI
 
-Recordings are saved under `$XDG_DATA_HOME/fleet-replay/sessions.sqlite3` (default `~/.local/share/fleet-replay/sessions.sqlite3`). No history is purged automatically. A recording ends after 8 hours at the latest; closing the app stops its capture. An interrupted capture is marked incomplete on restart and existing samples remain readable.
+Recordings are saved under `$XDG_DATA_HOME/fleet-replay/sessions.sqlite3` (default `~/.local/share/fleet-replay/sessions.sqlite3`). A capture database from version 0.1.0 is upgraded in place the first time this version opens it. Before it changes anything it copies the file to `sessions.sqlite3.bak-v0-<UTC time>` with SQLite's backup API, so every old sample stays readable. A database written by a newer version is refused with a message and left untouched. No history is purged automatically. A recording ends after 8 hours at the latest; closing the app stops its capture. An interrupted capture is marked incomplete on restart and existing samples remain readable.
 
 ```bash
 ./run.sh --record 30 --interval 2 --name "Graphics + AI" --lm-studio

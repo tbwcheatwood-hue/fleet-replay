@@ -10,7 +10,8 @@ import sqlite3
 import sys
 import time
 
-from replay_core import COLLECTORS, Recorder, Setup, Store, VERSION, add_demo, bucket_series, default_db, export_csv, validate_origin
+from replay_core import (COLLECTORS, Recorder, Setup, SchemaTooNew, Store, VERSION, WindowCache,
+                         add_demo, bucket_series, default_db, export_csv, validate_origin)
 
 BG, PANEL, RAISED = '#0b1018','#111a27','#162233'
 TEXT, MUTED, DIM, GRID = '#e6edf6','#a0b0c6','#788ca6','#27374b'
@@ -44,6 +45,9 @@ def run_gui(path, options):
             self.play_clock=time.monotonic()
             self.samples, self.ev, self.session_ids = [],[],[]
             self.rows, self.times, self.pci, self.detail_ids = {},{},{},{}
+            self.devices, self.names, self.cache = [],{},WindowCache()
+            self.revision, self.coarse, self.bucket = 0,False,0.0
+            self.coarse_source = 'samples'
             self.loading=False
             self.draw_pending=None
 
@@ -191,20 +195,21 @@ def run_gui(path, options):
             self.follow=bool(self.rec and self.rec.sid==sid)
             self.b_play.config(text='▶  Replay',state='normal')
             self.b_export.config(state='normal')
+            self.cache.clear()
             self.update_data()
-            if not self.samples and not self.ev: self.banner('Waiting for the first data point.')
+            if not self.devices and not self.revision: self.banner('Waiting for the first data point.')
             self.redraw()
 
         def update_data(self):
+            # Bounded: one session row, one device list, one newest-sample probe.
+            # Samples and events load per viewport in load_window().
             self.selected=self.store.session(self.sid)
-            self.samples=self.store.readings(self.sid)
-            self.ev=self.store.events(self.sid)
-            rows=defaultdict(list)
-            for r in self.samples: rows[r['gpu']].append(r)
-            self.rows=dict(sorted(rows.items(),key=lambda v:(v[1][0]['bus'],v[0])))
-            self.times={gpu:[r['t'] for r in rr] for gpu,rr in self.rows.items()}
-            self.pci={gpu: rr[0]['bus'].removeprefix('00000000:') for gpu,rr in self.rows.items()}
-            end=max(self.samples[-1]['t'] if self.samples else 0,self.ev[-1]['t'] if self.ev else 0)
+            self.revision=self.store.latest(self.sid)
+            devices=self.store.devices(self.sid)
+            self.devices=[d['gpu'] for d in devices]
+            self.names={d['gpu']:d['name'] for d in devices}
+            self.pci={d['gpu']:d['bus'].removeprefix('00000000:') for d in devices}
+            end=self.revision
             live=self.rec and self.rec.sid==self.sid and not self.rec.done.is_set()
             self.duration=max(end,self.rec.elapsed() if live else (self.selected['duration'] or 0))
             if self.follow: self.cursor=self.duration
@@ -263,7 +268,7 @@ def run_gui(path, options):
             data=self.setup_dialog()
             if not data: return
             try: self.rec=Recorder(self.path,*data)
-            except (OSError,ValueError,sqlite3.Error) as e:
+            except (OSError,ValueError,sqlite3.Error,SchemaTooNew) as e:
                 messagebox.showerror('Could not start capture',str(e),parent=self.root)
                 return
             self.b_record.config(state='disabled')
@@ -379,6 +384,38 @@ def run_gui(path, options):
                 self.go(None,self.detail_ids[sel[0]])
                 return 'break'
 
+        def load_window(self,left,right,pixels):
+            """One bounded viewport fetch per (session, revision, range). Cached."""
+            key=(self.sid,self.revision,round(left,3),round(right,3),int(max(pixels,2)))
+            data=self.cache.get(key)
+            if data is None:
+                # Bound the rows by the pixels we can draw: about one row per pixel per card.
+                rows,truncated=self.store.window(self.sid,left,right,limit=max(64,int(pixels)*2))
+                coarse,bucket=truncated,0.0
+                if truncated:
+                    # Too many rows to send: one min/max envelope row per pixel.
+                    bucket=max((right-left)/max(pixels,2),1.0)
+                    rows=[]
+                    for r in self.store.envelope(self.sid,left,right,bucket):
+                        mid=(r['t0']+r['t1'])/2
+                        for util,used in ((r['util_lo'],r['used_lo']),(r['util_hi'],r['used_hi'])):
+                            rows.append({'gpu':r['gpu'],'t':mid,'util':util,'used':used,
+                                         'total':r['total'],'temp':None,'watts':None})
+                    rows.sort(key=lambda r:(r['t'],r['gpu']))
+                else:
+                    rows=[dict(r) for r in rows]
+                events,_=self.store.events_window(self.sid,left,right)
+                data=self.cache.put(key,(rows,[dict(e) for e in events],coarse,bucket,
+                                       self.store.last_envelope_source if coarse else 'samples'))
+            rows,events,coarse,bucket,source=data
+            self.coarse,self.bucket,self.coarse_source=coarse,bucket,source
+            self.ev=events
+            by={gpu:[] for gpu in self.devices}
+            for r in rows:
+                if r['gpu'] in by: by[r['gpu']].append(r)
+            self.rows=by
+            self.times={g:[r['t'] for r in rr] for g,rr in by.items()}
+
         def redraw(self):
             if self.draw_pending is None:
                 self.draw_pending=self.root.after_idle(self.draw)
@@ -403,6 +440,7 @@ def run_gui(path, options):
                 self.left=max(0,min(whole-span,self.cursor-span/2))
                 self.right=self.left+span
             left,right=self.left,self.right
+            self.load_window(left,right,g1-g0)
             relative=lambda t:g0+(t-left)/(right-left)*(g1-g0)
             gpu_count=len(self.rows)
             lanes=[('Models',lambda e:e['source'] in ('LM Studio','Ollama')),
@@ -426,15 +464,16 @@ def run_gui(path, options):
                 c.create_rectangle(1,y,width-2,y+69,fill=PANEL,outline='')
                 c.create_line(g0,y+7,g0,y+61,fill=GRID)
                 c.create_line(g0,y+61,g1,y+61,fill=GRID)
-                label=rr[0]['name'].replace('NVIDIA GeForce ','')
+                label=self.names.get(gpu,gpu).replace('NVIDIA GeForce ','')
                 c.create_text(10,y+23,text=label[:19],anchor='w',fill=TEXT,font=('TkDefaultFont',9,'bold'))
-                c.create_text(10,y+42,text='PCI '+self.pci[gpu],anchor='w',fill=MUTED,font=('TkFixedFont',8))
+                c.create_text(10,y+42,text='PCI '+self.pci.get(gpu,'—'),anchor='w',fill=MUTED,font=('TkFixedFont',8))
                 seq=self.times[gpu]
                 lo=bisect_left(seq,left); hi=bisect_left(seq,right+1e-9)
                 visible=rr[lo:hi]
+                gap=max(3*self.selected['interval'],1.8) if not self.coarse else max(2.5*self.bucket,1.8)
                 for color, values in [(VIOLET,((r['t'],(100*r['used']/r['total']) if r['used'] is not None and r['total'] else None) for r in visible)),
                                       (CYAN,((r['t'],r['util']) for r in visible))]:
-                    for seg in bucket_series(values,left,right,g1-g0,max(3*self.selected['interval'],1.8)):
+                    for seg in bucket_series(values,left,right,g1-g0,gap):
                         coords=[p for t,v in seg for p in (relative(t),y+61-.52*max(0,min(v,100)))]
                         if len(coords)==2:
                             x,q=coords; c.create_oval(x-2,q-2,x+2,q+2,outline='',fill=color)
@@ -461,18 +500,22 @@ def run_gui(path, options):
             self.render_details()
 
         def render_details(self):
-            items=[]
+            items=[] if not self.coarse else ['coarse view: %gs buckets from %s, min–max shown, temperature and power not resampled' % (round(self.bucket,1), '10 s rollups' if self.coarse_source=='rollups' else 'raw samples')]
+            limit=max(2*self.selected['interval'],1.3) if not self.coarse else max(2.5*self.bucket,1.3)
             for gpu,rr in self.rows.items():
                 times=self.times[gpu]
+                if not rr:
+                    items.append(f'PCI {self.pci.get(gpu,"—")}  No sample in this window')
+                    continue
                 idx=bisect_left(times,self.cursor)
                 candidates=rr[max(idx-1,0):min(idx+1,len(rr))]
                 row=min(candidates,key=lambda r:abs(r['t']-self.cursor))
-                if abs(row['t']-self.cursor)>max(2*self.selected['interval'],1.3):
-                    items.append(f'PCI {self.pci[gpu]}  No nearby sample')
+                if abs(row['t']-self.cursor)>limit:
+                    items.append(f'PCI {self.pci.get(gpu,"—")}  No nearby sample')
                     continue
-                items.append(f"PCI {self.pci[gpu]}   {amount(row['util'],'% GPU'):>8}   {amount(row['used'],' MiB'):>10} / {amount(row['total'],' MiB'):>10}   {amount(row['temp'],' °C'):>6}   {amount(row['watts'],' W',1):>7}")
-            self.readout.config(text='\n'.join(items[:3]) or 'No GPU readings. Provider and marker events can still be replayed.')
-            closest=sorted(sorted(self.ev,key=lambda e:(abs(e['t']-self.cursor),e['t']))[:5],key=lambda e:e['t'])
+                items.append(f"PCI {self.pci.get(gpu,'—')}   {amount(row['util'],'% GPU'):>8}   {amount(row['used'],' MiB'):>10} / {amount(row['total'],' MiB'):>10}   {amount(row['temp'],' °C'):>6}   {amount(row['watts'],' W',1):>7}")
+            self.readout.config(text='\n'.join(items[:4]) or 'No GPU readings. Provider and marker events can still be replayed.')
+            closest=sorted(self.store.events_near(self.sid,self.cursor,60,5),key=lambda e:e['t'])
             keys=[str(e['id']) for e in closest]
             if keys==list(self.detail_ids): return
             self.detail_ids={str(e['id']):e['t'] for e in closest}
@@ -530,6 +573,9 @@ def main(argv=None):
             if rec.error: raise RuntimeError(rec.error)
         else:
             run_gui(opt.db,opt)
+    except SchemaTooNew as e:
+        print('Fleet Replay:',e,file=sys.stderr)
+        return 3
     except (OSError,sqlite3.Error,ValueError,RuntimeError,ImportError) as e:
         print('Fleet Replay:',e,file=sys.stderr)
         return 1
