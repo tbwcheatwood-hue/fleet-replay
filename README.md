@@ -4,7 +4,7 @@ A standalone Linux desktop recorder and timeline for a two-GPU workstation. Home
 
 ![Fleet Replay showing two GPU lanes, a Temu Borg request lane and the evidence list](docs/screenshot-example.png)
 
-*Screenshots use the bundled synthetic capture, not real workstation data.*
+*Screenshots use the bundled synthetic capture, not real workstation data. The strip under the chart is the minimap; the amber band is a selected range.*
 
 ![Fleet Replay drawing an eight-hour capture from 10 s rollup buckets](docs/screenshot-eight-hours.png)
 
@@ -50,7 +50,7 @@ Extract the ZIP, or clone this repository, then run `./run.sh --example` from th
 1. On the workstation, run `nvidia-smi -L` and identify the GPUs by PCI bus address/UUID. Fleet Replay uses NVIDIA's `nvidia-smi` and keeps two similarly named cards separate by UUID. It shows PCI bus IDs as readable labels.
 2. Open **Record**, name the capture, and leave the GPU interval at 2 seconds. Enable optional local data sources if desired. Leave them off for a GPU-only recording.
 3. Add markers just **before** each phase: graphics only, AI only, and both. Stop the capture, click or drag to a marker, and compare activity across the two GPU rows. Cyan is GPU utilization; violet is VRAM used as a fraction of that card's capacity. Exact readings, temperatures, and power are shown near the cursor when available. Gaps or unavailable sensors are not zeros.
-4. Press Space with the chart focused to replay/pause; use the arrow keys to step or double-click an event to jump to it. Choose a shorter zoom window for a close-up. Export CSV only when you want to share or analyze the capture.
+4. Press Space with the chart focused to replay/pause; use the arrow keys to step or double-click an event to jump to it. Choose a shorter zoom window for a close-up, or drag across the strip under the chart to pick any range, such as 30 seconds around a slowdown. Double-click the strip to go back to the whole capture. Export CSV only when you want to share or analyze the capture.
 
 The timing of events can suggest a cause but cannot establish one. Fleet Replay does not assign applications to cards or inspect process names. A model load does not prove that inference is using a specific GPU. Temu Borg elapsed values are durations reported by the gateway, not separate queue/wait measurements.
 

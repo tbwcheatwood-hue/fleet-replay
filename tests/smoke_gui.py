@@ -51,6 +51,25 @@ with tempfile.TemporaryDirectory() as d:
             assert any('8000 ms' in tree.item(item,'values') for item in tree.get_children())
             if CAPTURE:
                 subprocess.run(['import','-window','root',CAPTURE],check=True)
+            # Brush a range on the minimap: the chart must follow it.
+            canvases=[w for w in all_widgets if w.winfo_class()=='Canvas']
+            chart,mini=canvases[0],canvases[1]
+            combo=next(w for w in all_widgets if w.winfo_class()=='TCombobox')
+            mini.event_generate('<Button-1>',x=150,y=26)
+            mini.event_generate('<B1-Motion>',x=400,y=26)
+            mini.event_generate('<ButtonRelease-1>',x=400,y=26)
+            root.update_idletasks()
+            assert combo.get()=='Selection',combo.get()
+            assert any(w.winfo_class()=='Label' and 'Showing 0' in w.cget('text') for w in widgets(root))
+            # The chart must now start after 00:00, and go back when cleared.
+            def ruler():
+                return [chart.itemcget(i,'text') for i in chart.find_all() if chart.type(i)=='text']
+            assert '00:00' not in ruler(),ruler()[:6]
+            combo.set('Entire session')
+            combo.event_generate('<<ComboboxSelected>>')
+            root.update_idletasks()
+            assert combo.get()=='Entire session',combo.get()
+            assert '00:00' in ruler(),ruler()[:6]
             button(root,'▶  Replay').invoke()
             root.after(220,proceed(step3))
 
@@ -89,4 +108,5 @@ with tempfile.TemporaryDirectory() as d:
         if errors: raise errors[0]
     finally:
         tk.Tk.mainloop=original
-print('GUI: loaded example, scrubbed, inspected an event, replayed, recorded, stopped and reopened.')
+print('GUI: loaded example, scrubbed, inspected an event, brushed a range on the minimap, '
+      'cleared it, replayed, recorded, stopped and reopened.')

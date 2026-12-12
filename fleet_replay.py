@@ -42,6 +42,7 @@ def run_gui(path, options):
             self.store=Store(path)
             self.rec, self.sid, self.selected = None,None,None
             self.cursor,self.duration,self.left,self.right=0,0,0,1
+            self.selection,self.brush=None,None
             self.playing,self.follow,self.quitting=False,False,False
             self.play_clock=time.monotonic()
             self.samples, self.ev, self.session_ids = [],[],[]
@@ -53,8 +54,8 @@ def run_gui(path, options):
             self.draw_pending=None
 
             root.title('Fleet Replay')
-            root.geometry('1100x745')
-            root.minsize(840,650)
+            root.geometry('1100x820')
+            root.minsize(840,700)
             root.configure(bg=BG)
             style=ttk.Style(root)
             style.theme_use('clam')
@@ -128,7 +129,7 @@ def run_gui(path, options):
 
             chart=tk.Frame(work,bg=BG)
             chart.pack(fill='both',expand=True,pady=(4,5))
-            self.canvas=tk.Canvas(chart,bg=BG,highlightthickness=0,cursor='crosshair',height=290)
+            self.canvas=tk.Canvas(chart,bg=BG,highlightthickness=0,cursor='crosshair',height=200)
             scroll=ttk.Scrollbar(chart,orient='vertical',command=self.canvas.yview)
             self.canvas.configure(yscrollcommand=scroll.set)
             self.canvas.pack(side='left',fill='both',expand=True)
@@ -140,6 +141,17 @@ def run_gui(path, options):
             self.canvas.bind('<Button-4>',lambda _:self.canvas.yview_scroll(-1,'units'))
             self.canvas.bind('<Button-5>',lambda _:self.canvas.yview_scroll(1,'units'))
 
+            # Minimap: the whole capture in one strip, with a brush for ranges.
+            mini=tk.Frame(work,bg=BG)
+            mini.pack(fill='x',pady=(0,5))
+            self.mini=tk.Canvas(mini,bg=PANEL,highlightthickness=0,height=56,cursor='sb_h_double_arrow')
+            self.mini.pack(fill='x')
+            self.mini.bind('<Configure>',lambda _:self.redraw())
+            self.mini.bind('<Button-1>',self.brush_start)
+            self.mini.bind('<B1-Motion>',self.brush_move)
+            self.mini.bind('<ButtonRelease-1>',self.brush_end)
+            self.mini.bind('<Double-Button-1>',self.brush_clear)
+
             transport=tk.Frame(work,bg=PANEL)
             transport.pack(fill='x',pady=(2,5))
             self.b_play=ttk.Button(transport,text='▶  Replay',command=self.play,state='disabled')
@@ -147,9 +159,9 @@ def run_gui(path, options):
             self.b_live=ttk.Button(transport,text='↦  Live edge',command=self.live,state='disabled')
             self.b_live.pack(side='left',padx=5)
             self.zoom=tk.StringVar(value='Entire session')
-            zoom=ttk.Combobox(transport,textvariable=self.zoom,values=list(ZOOMS),width=16,state='readonly')
+            zoom=ttk.Combobox(transport,textvariable=self.zoom,values=list(ZOOMS)+['Selection'],width=16,state='readonly')
             zoom.pack(side='right')
-            zoom.bind('<<ComboboxSelected>>',lambda _:self.redraw())
+            zoom.bind('<<ComboboxSelected>>',self.set_zoom)
             self.label(transport,text='GPU utilization',bg=PANEL,fg=CYAN,font=('TkDefaultFont',9)).pack(side='left',padx=(6,7))
             self.label(transport,text='VRAM used',bg=PANEL,fg=VIOLET,font=('TkDefaultFont',9)).pack(side='left')
 
@@ -166,7 +178,7 @@ def run_gui(path, options):
             self.table.bind('<Double-1>',self.jump_event)
             self.table.bind('<Return>',self.jump_event)
 
-            self.status=self.label(self.root,text='Click or drag the timeline. Space replays, ←/→ step, double-click an event to jump.',fg=MUTED,padx=20,pady=8,font=('TkDefaultFont',9))
+            self.status=self.label(self.root,text='Click or drag the timeline. Drag the strip under the chart to pick a range, double-click it to clear. Space replays, ←/→ step.',fg=MUTED,padx=20,pady=8,font=('TkDefaultFont',9))
             self.status.pack(fill='x')
 
         def banner(self,msg):
@@ -195,6 +207,8 @@ def run_gui(path, options):
 
         def load(self,sid):
             self.sid,self.cursor,self.playing=sid,0,False
+            self.selection,self.brush=None,None
+            self.zoom.set('Entire session')
             self.follow=bool(self.rec and self.rec.sid==sid)
             self.b_play.config(text='▶  Replay',state='normal')
             self.b_export.config(state='normal')
@@ -217,6 +231,7 @@ def run_gui(path, options):
             end=self.revision
             live=self.rec and self.rec.sid==self.sid and not self.rec.done.is_set()
             self.duration=max(end,self.rec.elapsed() if live else (self.selected['duration'] or 0))
+            if self.selection: self.selection=(self.selection[0],min(self.selection[1],max(self.duration,0.5)))
             if self.follow: self.cursor=self.duration
             self.title.config(text=self.selected['name'])
             if self.selected['demo']: mode,fg='SYNTHETIC EXAMPLE',AMBER
@@ -446,7 +461,10 @@ def run_gui(path, options):
 
             span=ZOOMS.get(self.zoom.get())
             whole=max(self.duration,1)
-            if span is None or span>=whole: self.left,self.right=0,whole
+            if self.selection and self.selection[1]>self.selection[0]:
+                self.left,self.right=self.selection
+                if self.zoom.get()!='Selection': self.zoom.set('Selection')
+            elif span is None or span>=whole: self.left,self.right=0,whole
             else:
                 self.left=max(0,min(whole-span,self.cursor-span/2))
                 self.right=self.left+span
@@ -509,6 +527,106 @@ def run_gui(path, options):
             c.create_polygon(x-5,21,x+5,21,x,28,fill=AMBER,outline='')
             self.clock.config(text=fmt_time(self.cursor,True)+'  /  '+fmt_time(self.duration,True))
             self.render_details()
+            self.draw_minimap()
+
+        def time_at_minimap(self,x):
+            width=max(self.mini.winfo_width(),320)
+            left,right=8,width-8
+            return max(0,min(self.duration,(x-left)/max(right-left,1)*max(self.duration,1e-9)))
+
+        def draw_minimap(self):
+            """Whole-session overview plus the current range and the brush."""
+            c=self.mini
+            c.delete('all')
+            width=max(c.winfo_width(),320)
+            height=max(int(c.winfo_height()),20)
+            if self.sid is None or self.duration<=0:
+                c.create_text(10,height/2,anchor='w',fill=DIM,font=('TkDefaultFont',8),
+                              text='Whole capture, one strip. Drag here to pick a range.')
+                return
+            left,right=8,width-8
+            top,bottom=15,max(height-9,30)
+            whole=max(self.duration,1)
+            key=('mini',self.sid,self.revision,int(width))
+            plotted=self.cache.get(key)
+            if plotted is None:
+                bucket=max(whole/max(right-left,2),1.0)
+                series={}
+                for row in self.store.envelope(self.sid,0,whole,bucket):
+                    value=row['util_hi'] if row['util_hi'] is not None else row['util_lo']
+                    series.setdefault(row['gpu'],[]).append(((row['t0']+row['t1'])/2,value))
+                marks=[e['t'] for e in self.store.events_window(self.sid,0,whole,limit=400)[0]
+                       if e['kind']=='marker']
+                plotted=self.cache.put(key,(series,marks[:200]))
+            series,marks=plotted
+            for i,gpu in enumerate(sorted(series)):
+                color=CYAN if i==0 else VIOLET
+                coords=[p for t,v in series[gpu]
+                        for p in (left+(t/whole)*(right-left),
+                                  bottom-(max(0.0,min(v or 0.0,100.0)))/100*(bottom-top))]
+                if len(coords)>=4: c.create_line(*coords,fill=color,width=1)
+            c.create_text(left,6,anchor='nw',fill=DIM,font=('TkFixedFont',7),text='00:00')
+            c.create_text(right,6,anchor='ne',fill=DIM,font=('TkFixedFont',7),text=fmt_time(whole))
+            for t in marks:
+                x=left+(t/whole)*(right-left)
+                c.create_line(x,bottom-5,x,bottom,fill=AMBER)  # marker ticks, not full lines
+            c.create_rectangle(left,top,right,bottom,outline=GRID)
+            view0=left+(self.left/whole)*(right-left)
+            view1=left+(self.right/whole)*(right-left)
+            c.create_rectangle(view0,top,max(view1,view0+2),bottom,outline=DIM)
+            if self.brush:
+                a,b=sorted((min(self.brush),max(self.brush)))
+                c.create_rectangle(a,top,b,bottom,outline=AMBER,fill=AMBER,stipple='gray12')
+            if self.selection:
+                s0=left+(self.selection[0]/whole)*(right-left)
+                s1=left+(self.selection[1]/whole)*(right-left)
+                c.create_rectangle(s0,top,s1,bottom,outline=AMBER,fill=AMBER,stipple='gray25')
+                c.create_text((s0+s1)/2,6,anchor='n',fill=AMBER,font=('TkFixedFont',7),
+                              text=fmt_time(self.selection[1]-self.selection[0],True))
+            x=left+(self.cursor/whole)*(right-left)
+            c.create_line(x,top,x,bottom,fill=TEXT,width=1)  # thin playhead, not a band
+
+        def brush_start(self,e):
+            if not self.sid or self.duration<=0: return
+            self.mini.focus_set()
+            self.brush=(e.x,e.x)
+            self.redraw()
+
+        def brush_move(self,e):
+            if not self.brush: return
+            self.brush=(self.brush[0],e.x)
+            self.redraw()
+
+        def brush_end(self,e):
+            if not self.brush: return
+            anchor=self.brush[0]
+            self.brush=None
+            if abs(e.x-anchor)<6:
+                self.go(None,self.time_at_minimap(e.x))
+                return
+            lo,hi=sorted((self.time_at_minimap(anchor),self.time_at_minimap(e.x)))
+            if hi-lo<0.5: return
+            self.playing,self.follow=False,False
+            self.b_play.config(text='▶  Replay')
+            self.selection=(lo,hi)
+            self.zoom.set('Selection')
+            if not lo<=self.cursor<=hi: self.cursor=(lo+hi)/2
+            self.redraw()
+            self.banner('Showing %s. Drag the strip again for another range, double-click it to clear.'
+                        % fmt_time(hi-lo,True))
+
+        def brush_clear(self,_=None):
+            self.selection,self.brush=None,None
+            self.zoom.set('Entire session')
+            self.redraw()
+            self.banner('Showing the entire capture.')
+
+        def set_zoom(self,_=None):
+            if self.zoom.get()=='Selection':
+                if not self.selection: self.zoom.set('Entire session')
+            else:
+                self.selection=None
+            self.redraw()
 
         def render_details(self):
             items=[] if not self.coarse else ['coarse view: %gs buckets from %s, min–max shown, temperature and power not resampled' % (round(self.bucket,1), '10 s rollups' if self.coarse_source=='rollups' else 'raw samples')]

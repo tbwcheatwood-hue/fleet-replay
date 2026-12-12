@@ -156,6 +156,62 @@ class ReplayTest(unittest.TestCase):
                          [('GPU-a', '01:00.0'), ('GPU-b', '05:00.0')])
 
 
+def load_capture_tool():
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / 'tools' / 'capture_window.py'
+    spec = importlib.util.spec_from_file_location('capture_window_tool', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class CaptureToolTest(unittest.TestCase):
+    """The screenshot crop must survive 100 %, 125 % and 200 % scaling."""
+
+    BOX = (410, 145, 1100, 800)
+
+    def painted(self, scale, screen_pixels):
+        from PIL import Image
+        size = (round(1600 * scale), round(1000 * scale))
+        image = Image.new('RGB', size, (190, 30, 30))
+        rect = (round(self.BOX[0] * scale), round(self.BOX[1] * scale),
+                round((self.BOX[0] + self.BOX[2]) * scale),
+                round((self.BOX[1] + self.BOX[3]) * scale))
+        image.paste((11, 16, 24), rect)
+        ax = rect[2] - round(320 * scale)
+        ay = rect[1] + round(40 * scale)
+        image.paste((0x6e, 0xeb, 0xdc), (ax, ay, ax + round(80 * scale), ay + round(24 * scale)))
+        return image, rect, size
+
+    def test_crop_finds_the_window_at_every_scale(self):
+        tool = load_capture_tool()
+        for scale in (1.0, 1.25, 2.0):
+            image, rect, _ = self.painted(scale, 1600)
+            # Tk reports logical pixels: the box is unscaled, the screen is 1600.
+            self.assertEqual(tool.choose_rect(image, self.BOX, (1600,)), rect,
+                             'logical pixels at %s scaling' % scale)
+            # Tk reports physical pixels: box and screen are both already scaled.
+            box = tuple(round(value * scale) for value in self.BOX)
+            screen = round(1600 * scale)
+            chosen = tool.choose_rect(image, box, (screen,))
+            # A box is a point plus a size, so the far edge may differ by 1 px.
+            for got, want in zip(chosen, rect):
+                self.assertLessEqual(abs(got - want), 1,
+                                     'physical pixels at %s scaling: %s vs %s' % (scale, chosen, rect))
+
+    def test_a_crop_that_leaves_the_image_is_rejected(self):
+        tool = load_capture_tool()
+        image, _, _ = self.painted(1.0, 1600)
+        self.assertEqual(tool.candidate_rects((1500, 900, 1100, 800), image.size, (1600,)), [])
+        self.assertIsNone(tool.choose_rect(image, (1500, 900, 1100, 800), (1600,)))
+
+    def test_the_crop_holds_the_app_colour_and_not_the_desktop(self):
+        tool = load_capture_tool()
+        image, rect, _ = self.painted(1.0, 1600)
+        self.assertTrue(tool.looks_like_app(image, rect))
+        self.assertFalse(tool.looks_like_app(image, (10, 10, 600, 400)))
+
+
 class PhaseATest(unittest.TestCase):
     """Schema ledger, v0.1 compatibility and the bounded viewport seam."""
 
